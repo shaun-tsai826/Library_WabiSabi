@@ -1,6 +1,6 @@
 # STEPS.md：Library_WabiSabi 開發步驟紀錄
 
-> 對應文件：BDD.md v1.6.0、DESIGN.md v1.5.0、PROMPT.md v1.7.0（步驟 17 起；步驟 16 對應 BDD v1.5.0、DESIGN v1.4.0；步驟 15 對應 BDD v1.4.0、DESIGN v1.3.0；步驟 14 對應 BDD v1.3.0、DESIGN v1.2.0；步驟 13 對應 BDD v1.2.0；步驟 0～12 對應 BDD v1.1.0、DESIGN v1.1.0）
+> 對應文件：BDD.md v1.6.0、DESIGN.md v1.6.0、PROMPT.md v1.7.0（步驟 18 起；步驟 17 對應 DESIGN v1.5.0；步驟 16 對應 BDD v1.5.0、DESIGN v1.4.0；步驟 15 對應 BDD v1.4.0、DESIGN v1.3.0；步驟 14 對應 BDD v1.3.0、DESIGN v1.2.0；步驟 13 對應 BDD v1.2.0；步驟 0～12 對應 BDD v1.1.0、DESIGN v1.1.0）
 > 這份文件記錄每一步「做了什麼、為什麼這樣做、怎麼確認成功」。照著從頭做一遍，就能自己重建整個專案。
 
 ---
@@ -27,6 +27,7 @@
 - [步驟 15：收藏書籍種類與搜尋（BDD v1.4.0、DESIGN v1.3.0）](#步驟-15收藏書籍種類與搜尋bdd-v140design-v130)
 - [步驟 16：收藏統計 Dashboard（BDD v1.5.0、DESIGN v1.4.0）](#步驟-16收藏統計-dashboardbdd-v150design-v140)
 - [步驟 17：出版社、頁數、備用封面與清除按鈕（BDD v1.6.0、DESIGN v1.5.0）](#步驟-17出版社頁數備用封面與清除按鈕bdd-v160design-v150)
+- [步驟 18：網站名稱改為「侘寂藏書」（DESIGN v1.6.0）](#步驟-18網站名稱改為侘寂藏書design-v160)
 - [如何快速上手](#如何快速上手)
 
 ---
@@ -12168,6 +12169,79 @@ git push origin main
 ```
 ```bash
 git branch -d feature/book-publisher-pages
+```
+
+---
+
+## 步驟 18：網站名稱改為「侘寂藏書」（DESIGN v1.6.0）
+
+### 目標
+導覽列左上角的網站名稱，以及瀏覽器分頁上的標題，從 `Library_WabiSabi` 改成中文的「侘寂藏書」。
+
+| 順序 | 做什麼 | commit |
+|---|---|---|
+| 1 | 從 `main` 開分支 `feature/site-name-zh` | — |
+| 2 | 前端兩個檔案、DESIGN.md v1.6.0、本節 | 本次 |
+| 3 | 在本機把分支合併進 `main`（保留合併 commit）、push、刪除分支 | 合併 commit |
+
+### 建立或修改的檔案
+```
+frontend/src/components/AppNavbar.vue   修改：左上角文字與開頭註解
+frontend/index.html                     修改：<title> 分頁標題
+documents/DESIGN.md                     修改：v1.6.0，4.1 導覽列左側文字
+```
+
+### 程式碼
+`frontend/src/components/AppNavbar.vue`（只改這兩行）
+```vue
+  左：侘寂藏書（回首頁）；右：首頁 ｜ 我的收藏 ｜ 登入 / 註冊（或「暱稱 (個人頁)」）
+```
+```vue
+    <RouterLink to="/" class="navbar__logo"><strong>侘寂藏書</strong></RouterLink>
+```
+
+`frontend/index.html`（只改這一行）
+```html
+    <title>侘寂藏書</title>
+```
+
+### 白話說明
+- 左上角的名稱寫在共用元件 `AppNavbar.vue` 裡，所有頁面共用同一個導覽列，所以改一處就全部頁面都會換。
+- 分頁標題在 `index.html` 的 `<title>`，這是整個網站唯一的 HTML 頁面，改這裡就好。
+- 沒有改的地方：資料夾名稱 `Library_WabiSabi`、`backend/pom.xml` 的描述、後端呼叫 Open Library 時用的 `USER_AGENT`、各文件標題裡的專案名稱。這些都是專案代號，不會出現在畫面上。
+
+### 驗證
+**驗證 1：前端建置**
+```bash
+cd ~/Projects/Library_WabiSabi/frontend
+```
+```bash
+npm run build
+```
+出現 `✓ built` 就代表沒有語法錯誤。
+
+**驗證 2：瀏覽器**
+前端開發伺服器（`npm run dev`）會自動重新載入，不用重啟。打開 `http://localhost:5173/`：
+- 左上角顯示「侘寂藏書」，點下去回首頁。
+- 瀏覽器分頁標題顯示「侘寂藏書」。
+- 切換到 375px、768px、1280px 寬度，名稱都完整顯示在同一行。
+
+### 18-3 在本機合併進 main
+和步驟 15-7 相同，把分支名稱換成 `feature/site-name-zh`：
+```bash
+git switch main
+```
+```bash
+git pull --ff-only
+```
+```bash
+git merge --no-ff feature/site-name-zh
+```
+```bash
+git push origin main
+```
+```bash
+git branch -d feature/site-name-zh
 ```
 
 ---
