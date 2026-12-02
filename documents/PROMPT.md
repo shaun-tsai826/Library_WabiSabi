@@ -1,8 +1,8 @@
 ---
 name: library-project-prompt
-version: v1.7.0
-date: 2026-11-02
-requires: BDD.md v1.6.0, DESIGN.md v1.5.0
+version: v1.8.0
+date: 2026-12-02
+requires: BDD.md v1.7.0, DESIGN.md v1.7.0
 ---
 
 # Library_WabiSabi：Claude Code 專案提示詞
@@ -12,8 +12,8 @@ requires: BDD.md v1.6.0, DESIGN.md v1.5.0
 版本紀錄在本文件最下方，不需要貼進去。
 
 ```text
-【提示詞版本】v1.7.0（2026-11-02）
-【對應文件版本】BDD.md v1.6.0、DESIGN.md v1.5.0。若專案內文件的版本與此不同，請先告訴我再開始。
+【提示詞版本】v1.8.0（2026-12-02）
+【對應文件版本】BDD.md v1.7.0、DESIGN.md v1.7.0。若專案內文件的版本與此不同，請先告訴我再開始。
 
 請幫我從零建立「圖書收藏與會員系統」，網站名稱 Library_WabiSabi。
 
@@ -152,6 +152,12 @@ backend/src/main/resources/application-local.properties（不進 git），由我
 19. 本機舊資料補資料：出版社為 NULL 的書（加入這些欄位之前存的）查詢時向外部來源補一次，只補出版社、頁數、封面。
     補過後出版社至少是空字串，之後不再重複查；兩個來源都無法使用時不存檔，下次再試。種子書籍出版社存空字串，不補。
 20. 首頁「清除」按鈕：清空輸入框、查詢結果與錯誤，游標移回輸入框；查詢中或沒有東西可清時停用（DESIGN.md 5.1）。
+21. 用書名或作者搜尋：首頁同一個輸入框，用「ISBN／書名／作者」三個按鈕選擇查詢方式（預設 ISBN，不自動判斷輸入內容）。
+    書名、作者先問 Google Books（q=intitle:… 或 q=inauthor:…），Google 查無或無法使用時改問 Open Library
+    （search.json 的 title= 或 author=）；404／503 的判斷方式與設計決策 1 相同。
+    候選書最多 10 本、ISBN 不重複；優先用 ISBN-13，只有 ISBN-10 時換算成 13 碼，沒有 ISBN 的結果略過。
+    搜尋結果不存進 books 表；使用者點選候選書後，前端再呼叫 GET /api/books/{isbn} 走原本的流程。
+    「回到搜尋結果」使用前端保留的清單，不重新呼叫 API（DESIGN.md 4.17、4.18、5.1-d）。
 
 【資料表】
 - users：id、nickname、nickname_lower（唯一）、mobile（唯一）、created_at
@@ -160,6 +166,8 @@ backend/src/main/resources/application-local.properties（不進 git），由我
 - 種子資料：BDD.md 的 2 本書，以及會員 Cooqle / 0900123456
 
 【API】（REST 一律加 /api 前綴，避免與前端頁面網址衝突）
+- GET /api/books/search?by=title&q=書名、GET /api/books/search?by=author&q=作者：公開。
+  200 候選書陣列（isbn、title、author、publisher、publishDate、coverUrl）；400 關鍵字空白或 by 不正確；404 兩個來源都查無；503 有來源無法使用且都沒有候選書（路徑寫在 /{isbn} 之前也不會衝突，Spring 會優先比對固定路徑）
 - GET /api/books/{isbn}：公開。200 書籍資料；400 格式錯誤；404 所有外部來源都查無；503 有外部來源無法使用且都沒查到
 - POST /api/auth/login：公開。登入/註冊合一。200 成功；400 欄位驗證錯誤；409 暱稱與手機號碼不符、此暱稱已被使用
 - POST /api/auth/logout：需登入，清除 Session
@@ -175,7 +183,7 @@ backend/src/main/resources/application-local.properties（不進 git），由我
 
 【前端頁面】
 共 4 個路由、7 張線稿，詳見 DESIGN.md 第 5 節：
-- 首頁 /：初始、查詢成功、查詢錯誤三種狀態
+- 首頁 /：初始、查詢成功、查詢錯誤三種狀態，以及書名／作者查詢的候選書清單
 - 登入/註冊 /login
 - 收藏 /favorites：已登入清單；未登入提示畫面僅作為 Session 失效時的備用
 - 個人頁 /profile
@@ -201,6 +209,11 @@ backend/src/main/resources/application-local.properties（不進 git），由我
 - MAJOR：技術棧或整體架構改變（例如換前端框架、換資料庫）
 - MINOR：新增或調整功能規則、設計決策
 - PATCH：只修正文字、錯字、說明
+
+### v1.8.0（2026-12-02）用書名或作者搜尋書籍
+- 新增：設計決策 21 用書名或作者搜尋（ISBN／書名／作者三個按鈕、Google 為主 Open Library 備援、候選清單、點選後走原本 ISBN 查詢）。
+- 新增：API GET /api/books/search?by=title|author&q=…（結果不存進 books 表）。
+- 對應文件：BDD.md v1.7.0、DESIGN.md v1.7.0。
 
 ### v1.7.0（2026-11-02）出版社、頁數、備用封面與清除按鈕
 - 修改：設計決策 12 加入出版社、頁數的欄位對應，以及「Google 缺的欄位由 Open Library 補」。
