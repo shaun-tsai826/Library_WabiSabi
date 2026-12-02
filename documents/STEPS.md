@@ -12246,6 +12246,1198 @@ git branch -d feature/site-name-zh
 
 ---
 
+## 步驟 19：用書名或作者搜尋書籍（BDD v1.7.0、DESIGN v1.7.0）
+
+### 目標
+原本首頁只能輸入 13 碼 ISBN 查書。這一步加上「用書名或作者搜尋」：
+1. 首頁還是**一個輸入框**，旁邊多了「ISBN／書名／作者」三個按鈕，選擇要用哪種方式查（預設 ISBN，原本的功能完全不變）。
+2. 書名、作者會列出最多 10 本**候選書**（同名的書常常有好幾個版本，一位作者也有很多本書）。
+3. 點選其中一本，就拿它的 ISBN 走原本的查詢流程：顯示詳細資料、存回本機、可以加入收藏。
+
+| 順序 | 做什麼 | commit |
+|---|---|---|
+| 1 | 從 `main` 開分支 `feature/book-title-search` | — |
+| 2 | BDD.md v1.7.0、DESIGN.md v1.7.0、PROMPT.md v1.8.0 | `15443a1` |
+| 3 | 後端：兩個 client 的書名／作者搜尋、`GET /api/books/search`、27 個測試 | `00791c9` |
+| 4 | 前端：查詢方式按鈕、候選書清單、回到搜尋結果 | `7bc3550` |
+| 5 | 文件（本節、DESIGN.md 版面調整、MANUAL_TEST.md 第 8 輪） | 本次 |
+| 6 | 在本機把分支合併進 `main`（保留合併 commit）、push、刪除分支 | 合併 commit |
+
+> 規格討論過程：一開始是「ISBN／書名」兩個模式；之後考慮過「一個輸入框自動判斷」，但書名也可能是純數字（例如《1984》），容易判斷錯；最後決定**一個輸入框＋三個按鈕，由使用者選擇**。
+
+### 名詞先解釋
+- **候選書（candidate）**：搜尋結果清單裡的每一本書。它們只是「可能是你要找的那本」，所以**不存進資料庫**，等你點選了才存。就像在書店用電腦查書名，螢幕先列出幾本，你指定一本，店員才去拿那一本。
+- **ISBN-10 與 ISBN-13**：同一本書的兩種編號格式。2007 年以前的書常常只有 10 碼，可以換算成 13 碼（前面加 978、重算最後一碼）。本專案的 `books` 表用 13 碼當主鍵，所以搜尋結果一律整理成 13 碼。
+- **`@RequestParam`**：從網址問號後面拿參數。`/api/books/search?by=title&q=深度工作力` 裡的 `by`、`q` 就是 request parameter。和 `@PathVariable`（網址路徑裡的 `{isbn}`）是不同的東西。
+- **`enum`（列舉）**：只有固定幾個值的型別，像紅綠燈只有紅、黃、綠。這裡的 `SearchType` 只有 `TITLE`、`AUTHOR` 兩個值，每個值帶著自己的 Google 語法、Open Library 參數和提示訊息。
+- **`LinkedHashMap`**：會記住放入順序的 Map。這裡用它「去掉重複的 ISBN，又保留原本的排序」。
+
+### 為什麼不直接「用書名取代 ISBN」？
+`books` 表用 ISBN 當主鍵、收藏也是記 ISBN。書名和作者都不是唯一的，沒辦法拿來當鑰匙。所以書名／作者搜尋只負責「找到 ISBN」，後面全部沿用原本的 ISBN 流程，收藏、補資料、封面的程式都不用改。
+
+```
+[ISBN] [書名] [作者]  ← 三個按鈕擇一
+   │      └──┬──┘
+   │         ▼
+   │   GET /api/books/search?by=title|author&q=… → 候選書清單（不存）
+   │         │ 點選一本
+   ▼         ▼
+ 原本的 GET /api/books/{isbn} → 存回本機 → 可收藏
+```
+
+### 建立或修改的檔案（19-1、19-2）
+```
+documents/BDD.md、DESIGN.md、PROMPT.md                         修改
+backend/src/main/java/com/wabisabi/library/
+├── common/Isbns.java                      新增：ISBN-10 → ISBN-13
+├── common/SearchType.java                 新增：搜尋方式（書名、作者）
+├── common/Messages.java                   修改：新增 5 則提示訊息
+├── client/GoogleBooksClient.java          修改：search、toCandidates（與 ISBN 查詢共用 fromVolumeInfo）
+├── client/OpenLibraryClient.java          修改：search、toCandidates
+├── service/BookService.java               修改：search（Google → Open Library、去重複、最多 10 本）
+└── controller/BookController.java         修改：GET /api/books/search
+backend/src/test/java/com/wabisabi/library/
+├── BookSearchApiTest.java                 新增：12 個測試
+├── common/IsbnsTest.java                  新增：3 個測試
+├── client/GoogleBooksClientSearchTest.java 新增：7 個測試
+└── client/OpenLibraryClientSearchTest.java 新增：5 個測試
+```
+
+### 19-1 規格：BDD v1.7.0、DESIGN v1.7.0、PROMPT v1.8.0
+- BDD 新增**需求 12**（11 個 Scenario／Scenario Outline）；DESIGN 新增 4.17 查詢方式切換、4.18 候選書清單、5.1-d 書名／作者查詢；PROMPT 新增設計決策 21 與新 API。
+- 開發前實際查過兩個 API：
+
+| | Google Books | Open Library |
+|---|---|---|
+| 書名 | `/volumes?q=intitle:書名` | `/search.json?title=書名` |
+| 作者 | `/volumes?q=inauthor:作者` | `/search.json?author=作者` |
+| 中文 | 書名、作者都查得到 | 「深度工作力」0 筆；「村上春樹」查得到，但多是日文、英文版 |
+| 一筆代表 | 一個版本，附 ISBN_13／ISBN_10 | 一部作品，`isbn` 混著所有版本 |
+
+  所以 Google 為主、Open Library 只當備援；Open Library 的候選書只取第一個 ISBN，也不顯示出版社（分不出版本）。
+
+### 19-2 後端：書名／作者搜尋 API
+
+**`common/Isbns.java`（新增，全文）**
+```java
+package com.wabisabi.library.common;
+
+import java.util.Optional;
+
+/**
+ * ISBN 小工具（書名搜尋時，兩個外部來源共用）。
+ *
+ * ISBN 有兩種長度：
+ * - ISBN-13：13 碼數字，例如 9780132350884（2007 年後的標準，本專案一律用這種）
+ * - ISBN-10：10 碼，最後一碼可能是 X，例如 0132350882（舊標準）
+ * ISBN-10 可以換算成 ISBN-13：前面加 978、去掉舊的檢查碼、再重算新的檢查碼。
+ */
+public final class Isbns {
+
+	private Isbns() {
+		// 只放靜態方法，不需要建立物件
+	}
+
+	/**
+	 * 把外部來源給的 ISBN 整理成 13 碼。
+	 * 先拿掉「-」和空白（有些資料寫成 978-0-13-235088-4）。
+	 *
+	 * @return 13 碼 → 原樣；10 碼 → 換算成 13 碼；其他 → 空的 Optional（不能用）
+	 */
+	public static Optional<String> toIsbn13(String raw) {
+		if (raw == null) {
+			return Optional.empty();
+		}
+		String isbn = raw.replace("-", "").replace(" ", "").toUpperCase();
+		if (isbn.matches("[0-9]{13}")) {
+			return Optional.of(isbn);
+		}
+		if (isbn.matches("[0-9]{9}[0-9X]")) {
+			return Optional.of(isbn10To13(isbn));
+		}
+		return Optional.empty();
+	}
+
+	/**
+	 * ISBN-10 → ISBN-13。
+	 * 例：0132350882 → 978 + 013235088 → 978013235088 + 檢查碼 4 → 9780132350884
+	 *
+	 * 檢查碼算法：前 12 碼由左到右，奇數位 ×1、偶數位 ×3 加總；
+	 * 檢查碼 = (10 - 總和除以 10 的餘數) 再除以 10 的餘數。
+	 */
+	static String isbn10To13(String isbn10) {
+		String first12 = "978" + isbn10.substring(0, 9);
+		int sum = 0;
+		for (int i = 0; i < 12; i++) {
+			int digit = first12.charAt(i) - '0';
+			sum += (i % 2 == 0) ? digit : digit * 3;
+		}
+		int check = (10 - sum % 10) % 10;
+		return first12 + check;
+	}
+}
+```
+
+**`common/SearchType.java`（新增，全文）**
+```java
+package com.wabisabi.library.common;
+
+/**
+ * 首頁的搜尋方式（BDD v1.7.0 需求 12）：用書名或用作者。
+ * （用 ISBN 查詢走另一支 API：GET /api/books/{isbn}，不在這裡。）
+ *
+ * enum（列舉）就是「只有固定幾個值」的型別，像紅綠燈只有紅、黃、綠。
+ * 每個值把「這種搜尋方式」需要的東西放在一起，其他類別就不用到處寫 if (書名) ... else (作者) ...：
+ * - param：API 網址上的寫法，例如 /api/books/search?by=title
+ * - googlePrefix：Google Books 的搜尋語法，例如 q=intitle:深度工作力
+ * - openLibraryParam：Open Library 的參數名稱，例如 search.json?title=clean code
+ * - 兩則提示訊息（文字仍然集中在 Messages）
+ */
+public enum SearchType {
+
+	TITLE("title", "intitle", "title", Messages.TITLE_REQUIRED, Messages.TITLE_NOT_FOUND),
+	AUTHOR("author", "inauthor", "author", Messages.AUTHOR_REQUIRED, Messages.AUTHOR_NOT_FOUND);
+
+	private final String param;
+	private final String googlePrefix;
+	private final String openLibraryParam;
+	private final String requiredMessage;
+	private final String notFoundMessage;
+
+	SearchType(String param, String googlePrefix, String openLibraryParam, String requiredMessage,
+			String notFoundMessage) {
+		this.param = param;
+		this.googlePrefix = googlePrefix;
+		this.openLibraryParam = openLibraryParam;
+		this.requiredMessage = requiredMessage;
+		this.notFoundMessage = notFoundMessage;
+	}
+
+	/**
+	 * 把網址上的 by=title / by=author 轉成 SearchType。
+	 *
+	 * @return 找不到對應的值時回傳 null（由 Service 回 400）
+	 */
+	public static SearchType fromParam(String value) {
+		for (SearchType type : values()) {
+			if (type.param.equals(value)) {
+				return type;
+			}
+		}
+		return null;
+	}
+
+	public String getGooglePrefix() {
+		return googlePrefix;
+	}
+
+	public String getOpenLibraryParam() {
+		return openLibraryParam;
+	}
+
+	public String getRequiredMessage() {
+		return requiredMessage;
+	}
+
+	public String getNotFoundMessage() {
+		return notFoundMessage;
+	}
+}
+```
+
+**`common/Messages.java`（新增的部分）**
+```java
+	// ===== 用書名或作者搜尋（BDD v1.7.0 需求 12；來源無法使用時共用 BOOK_LOOKUP_FAILED） =====
+	public static final String TITLE_REQUIRED = "請輸入書名";
+	public static final String TITLE_NOT_FOUND = "找不到符合書名的書籍";
+	public static final String AUTHOR_REQUIRED = "請輸入作者";
+	public static final String AUTHOR_NOT_FOUND = "找不到符合作者的書籍";
+	/** 網址的 by 不是 title 或 author（正常操作畫面不會發生，BDD 未定義） */
+	public static final String SEARCH_TYPE_INVALID = "搜尋方式不正確";
+```
+
+**`client/GoogleBooksClient.java`（新增的方法）**
+```java
+	/** 書名、作者搜尋最多向 Google 要幾筆（有些沒有 ISBN 會被略過，所以多要一些，最後由 BookService 取前 10 本） */
+	static final int SEARCH_FETCH_SIZE = 20;
+
+	/**
+	 * 用書名或作者搜尋候選書（BDD v1.7.0 需求 12）。回傳的 Book 只用來顯示清單，不會存進資料庫。
+	 *
+	 * @param type    TITLE → q=intitle:關鍵字（只比對書名）；AUTHOR → q=inauthor:關鍵字（只比對作者）
+	 * @return 有 ISBN 的候選書（照 Google 的順序）；Google 查無 → 空清單
+	 * @throws BookSourceUnavailableException Google 無法使用時
+	 */
+	public List<Book> search(SearchType type, String keyword) {
+		JsonNode root;
+		try {
+			// intitle: / inauthor: 代表只比對書名或作者，不會因為簡介剛好有這幾個字就被找出來
+			String prefix = type.getGooglePrefix();
+			RestClient.RequestHeadersSpec<?> request = apiKey.isEmpty()
+					? restClient.get().uri("/volumes?q={prefix}:{keyword}&maxResults={size}", prefix, keyword,
+							SEARCH_FETCH_SIZE)
+					: restClient.get().uri("/volumes?q={prefix}:{keyword}&maxResults={size}&key={key}", prefix,
+							keyword, SEARCH_FETCH_SIZE, apiKey);
+			root = request.retrieve().body(JsonNode.class);
+		} catch (RestClientException e) {
+			log.warn("Google Books 搜尋失敗（{} {}）：{}", type, keyword, maskKey(e.getMessage(), apiKey));
+			throw new BookSourceUnavailableException("Google Books", e);
+		}
+		return toCandidates(root);
+	}
+
+	/**
+	 * 把搜尋結果的 JSON 轉成候選書清單（書名、作者搜尋共用）。（package 層級可見，方便單元測試直接呼叫）
+	 *
+	 * 每一筆 item 的 ISBN 在 volumeInfo.industryIdentifiers：
+	 *   [ { "type": "ISBN_13", "identifier": "9789571394961" },
+	 *     { "type": "ISBN_10", "identifier": "9571394963" } ]
+	 * 有 ISBN_13 用 ISBN_13；只有 ISBN_10 就換算成 13 碼；都沒有（例如只有 "OTHER"）就略過這一筆。
+	 */
+	static List<Book> toCandidates(JsonNode root) {
+		List<Book> books = new ArrayList<>();
+		if (root == null) {
+			return books;
+		}
+		for (JsonNode item : root.path("items")) {
+			JsonNode info = item.path("volumeInfo");
+			Optional<String> isbn = findIsbn13(info.path("industryIdentifiers"));
+			if (isbn.isEmpty()) {
+				continue; // 沒有 ISBN 就沒辦法查詳細資料、也沒辦法收藏
+			}
+			fromVolumeInfo(isbn.get(), info).ifPresent(books::add);
+		}
+		return books;
+	}
+
+	/** 從 industryIdentifiers 找出 ISBN-13（優先）或由 ISBN-10 換算 */
+	private static Optional<String> findIsbn13(JsonNode identifiers) {
+		String isbn10 = null;
+		for (JsonNode id : identifiers) {
+			String type = text(id.path("type"));
+			String value = text(id.path("identifier"));
+			if (type.equals("ISBN_13")) {
+				Optional<String> isbn13 = Isbns.toIsbn13(value);
+				if (isbn13.isPresent()) {
+					return isbn13;
+				}
+			} else if (type.equals("ISBN_10") && isbn10 == null) {
+				isbn10 = value;
+			}
+		}
+		return Isbns.toIsbn13(isbn10);
+	}
+```
+原本 `toBook` 裡「把 volumeInfo 轉成 Book」的那一段，搬到新的 `private static Optional<Book> fromVolumeInfo(String isbn, JsonNode info)`，讓 ISBN 查詢和搜尋共用同一套欄位規則（書名不含副標題、作者用「、」連接、封面改 https）。`toBook` 現在只剩「取第一筆 item，交給 `fromVolumeInfo`」。
+
+**`client/OpenLibraryClient.java`（新增的方法）**
+```java
+	/** 書名、作者搜尋最多要幾筆（有些沒有 ISBN 會被略過，所以多要一些，最後由 BookService 取前 10 本） */
+	static final int SEARCH_FETCH_SIZE = 20;
+
+	/**
+	 * 用書名或作者搜尋候選書（BDD v1.7.0 需求 12）。回傳的 Book 只用來顯示清單，不會存進資料庫。
+	 *
+	 * @param type TITLE → title=關鍵字；AUTHOR → author=關鍵字
+	 * @return 有 ISBN 的候選書（照 Open Library 的順序）；查無 → 空清單
+	 * @throws BookSourceUnavailableException Open Library 無法使用時
+	 */
+	public List<Book> search(SearchType type, String keyword) {
+		JsonNode root;
+		try {
+			// fields 只要我們用得到的欄位，回傳的資料會小很多
+			root = restClient.get()
+					.uri("/search.json?{param}={keyword}&limit={size}&fields=title,author_name,first_publish_year,isbn,cover_i",
+							type.getOpenLibraryParam(), keyword, SEARCH_FETCH_SIZE)
+					.retrieve()
+					.body(JsonNode.class);
+		} catch (RestClientException e) {
+			log.warn("Open Library 搜尋失敗（{} {}）：{}", type, keyword, e.getMessage());
+			throw new BookSourceUnavailableException("Open Library", e);
+		}
+		return toCandidates(root);
+	}
+
+	/**
+	 * 把搜尋結果的 JSON 轉成候選書清單（書名、作者搜尋共用）。（package 層級可見，方便單元測試直接呼叫）
+	 *
+	 * JSON 大概長這樣：
+	 * { "numFound": 52,
+	 *   "docs": [ { "title": "Clean Code", "author_name": ["Robert C. Martin"],
+	 *               "first_publish_year": 2008, "cover_i": 9641232,
+	 *               "isbn": ["3826655486", "9780132350884", ...] } ] }
+	 *
+	 * 注意：Open Library 的一筆是一部「作品」，isbn 混著這部作品所有版本的 ISBN，
+	 * 分不出哪個是哪個版本，所以這裡只取第一個能用的 ISBN（13 碼優先，沒有才用 10 碼換算）。
+	 * 出版社也一樣分不出版本，所以候選書不放出版社；使用者點選後，會用這個 ISBN 查到該版本的完整資料。
+	 */
+	static List<Book> toCandidates(JsonNode root) {
+		List<Book> books = new ArrayList<>();
+		if (root == null) {
+			return books;
+		}
+		for (JsonNode doc : root.path("docs")) {
+			String title = text(doc.path("title"));
+			Optional<String> isbn = findIsbn13(doc.path("isbn"));
+			if (title.isEmpty() || isbn.isEmpty()) {
+				continue;
+			}
+
+			List<String> authors = new ArrayList<>();
+			for (JsonNode author : doc.path("author_name")) {
+				String name = text(author);
+				if (!name.isEmpty()) {
+					authors.add(name);
+				}
+			}
+
+			// first_publish_year 是數字（例如 2008），沒有時是空字串
+			String year = text(doc.path("first_publish_year"));
+
+			Book book = new Book(isbn.get(), limit(title, 255), limit(String.join("、", authors), 255),
+					limit(year, 20));
+			// cover_i 是封面編號，可以組成封面網址
+			int coverId = doc.path("cover_i").asInt(0);
+			if (coverId > 0) {
+				book.setCoverUrl("https://covers.openlibrary.org/b/id/" + coverId + "-M.jpg");
+			}
+			books.add(book);
+		}
+		return books;
+	}
+
+	/** 從 isbn 清單找出第一個 13 碼的 ISBN；沒有的話，用第一個 10 碼的換算 */
+	private static Optional<String> findIsbn13(JsonNode isbns) {
+		Optional<String> fromIsbn10 = Optional.empty();
+		for (JsonNode node : isbns) {
+			String value = text(node);
+			if (value.matches("[0-9]{13}")) {
+				return Optional.of(value);
+			}
+			if (fromIsbn10.isEmpty()) {
+				fromIsbn10 = Isbns.toIsbn13(value);
+			}
+		}
+		return fromIsbn10;
+	}
+```
+
+**`service/BookService.java`（新增的方法）**
+```java
+	/** 書名、作者搜尋最多回傳幾本候選書 */
+	static final int MAX_SEARCH_RESULTS = 10;
+
+	/**
+	 * 用書名或作者搜尋候選書（BDD v1.7.0 需求 12）。順序：
+	 * 0. 搜尋方式（by）必須是 title 或 author
+	 * 1. 關鍵字去除前後空白，不可為空白（「請輸入書名」或「請輸入作者」）
+	 * 2. 問 Google Books；有任何候選書就直接回傳，不再問 Open Library
+	 * 3. Google 查無或無法使用 → 問 Open Library
+	 * 4. 都沒有候選書：
+	 *    - 兩個來源都明確回答「查無」→ 404 找不到符合書名（作者）的書籍
+	 *    - 有任一來源無法使用 → 503 查詢失敗，請稍後再試
+	 *
+	 * 注意：搜尋結果「不存」進本機 books 表。使用者點選其中一本之後，
+	 * 前端會再呼叫 findByIsbn，那時才照原本的規則查詳細資料、存回本機。
+	 */
+	public List<BookResponse> search(String by, String rawKeyword) {
+		// 0. 搜尋方式
+		SearchType type = SearchType.fromParam(by);
+		if (type == null) {
+			throw new ApiException(HttpStatus.BAD_REQUEST, Messages.SEARCH_TYPE_INVALID);
+		}
+
+		// 1. 關鍵字檢查
+		String keyword = (rawKeyword == null) ? "" : rawKeyword.trim();
+		if (keyword.isEmpty()) {
+			throw new ApiException(HttpStatus.BAD_REQUEST, type.getRequiredMessage());
+		}
+
+		boolean anySourceUnavailable = false;
+
+		// 2. 問 Google Books
+		try {
+			List<Book> googleBooks = googleBooksClient.search(type, keyword);
+			if (!googleBooks.isEmpty()) {
+				return toSearchResults(googleBooks);
+			}
+		} catch (BookSourceUnavailableException e) {
+			anySourceUnavailable = true;
+		}
+
+		// 3. 問 Open Library
+		try {
+			List<Book> openLibraryBooks = openLibraryClient.search(type, keyword);
+			if (!openLibraryBooks.isEmpty()) {
+				return toSearchResults(openLibraryBooks);
+			}
+		} catch (BookSourceUnavailableException e) {
+			anySourceUnavailable = true;
+		}
+
+		// 4. 都沒有候選書
+		if (anySourceUnavailable) {
+			throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, Messages.BOOK_LOOKUP_FAILED);
+		}
+		throw new ApiException(HttpStatus.NOT_FOUND, type.getNotFoundMessage());
+	}
+
+	/**
+	 * 去掉重複的 ISBN（同一本書只留第一次出現的），最多取 MAX_SEARCH_RESULTS 本，再轉成回應。
+	 * LinkedHashMap 會記住放進去的順序，所以結果仍然照來源給的順序排。
+	 */
+	private List<BookResponse> toSearchResults(List<Book> books) {
+		Map<String, Book> byIsbn = new LinkedHashMap<>();
+		for (Book book : books) {
+			if (byIsbn.size() >= MAX_SEARCH_RESULTS) {
+				break;
+			}
+			byIsbn.putIfAbsent(book.getIsbn(), book);
+		}
+		List<BookResponse> results = new ArrayList<>();
+		for (Book book : byIsbn.values()) {
+			results.add(new BookResponse(book));
+		}
+		return results;
+	}
+```
+
+**`controller/BookController.java`（新增的方法）**
+```java
+	/**
+	 * GET /api/books/search?by=title&q=深度工作力
+	 * GET /api/books/search?by=author&q=村上春樹（BDD v1.7.0 需求 12）
+	 * 成功 200 + 候選書陣列；錯誤 400（關鍵字空白、by 不正確）/404（查無）/503（來源無法使用）。
+	 *
+	 * 為什麼不會被下面的 /{isbn} 搶走？Spring 比對網址時，固定的路徑（/search）優先於變數路徑（/{isbn}）。
+	 * required = false：網址沒帶參數時不讓 Spring 自己回錯誤，交給 Service 回 BDD 定義的訊息。
+	 */
+	@GetMapping("/search")
+	public List<BookResponse> search(@RequestParam(required = false) String by,
+			@RequestParam(required = false) String q) {
+		return bookService.search(by, q);
+	}
+```
+
+### 白話說明（19-2）
+- **書名和作者共用同一套程式**：兩者唯一的差別是「送給外部來源的寫法」和「提示訊息」，全部放進 `SearchType`。Service 和 client 只要問 `type.getGooglePrefix()`、`type.getNotFoundMessage()`，不用寫 `if (書名) … else (作者) …`。以後想加「出版社搜尋」，只要在 enum 多一行（再加訊息和測試）。
+- **兩個 client 各多一個 `search`**：和原本的 `findByIsbn` 長得很像——送請求、連不上就丟 `BookSourceUnavailableException`、收到 JSON 交給一個 `static` 方法轉換。轉換方法設成 package 層級可見，測試可以直接餵假 JSON，不用連網。
+- **為什麼向來源要 20 筆、最後只給 10 本？** 有些結果沒有 ISBN 會被略過，多要一些，才比較能湊滿 10 本。
+- **Service 的判斷順序和 ISBN 查詢一樣**：Google 有結果就用 Google；沒有（或連不上）才問 Open Library；兩邊都明確說沒有才回 404，只要有一邊連不上就回 503（那邊可能其實有）。
+- **`/search` 和 `/{isbn}` 不會打架**：Spring 比對網址時，寫死的路徑優先於變數路徑，所以 `/api/books/search` 不會被當成 ISBN「search」。
+- **攔截器不用改**：`LoginInterceptor` 只保護收藏與 `/api/auth/me`、`/api/auth/logout`，搜尋和 ISBN 查詢一樣是公開的。
+
+### 對應的 Scenario（BDD v1.7.0，後端部分）
+| Scenario | 測試 |
+|---|---|
+| 用書名搜尋，列出候選書 | `BookSearchApiTest.listsCandidatesFromGoogle`、`GoogleBooksClientSearchTest.mapsCandidates` |
+| 用作者搜尋，列出候選書 | `BookSearchApiTest.listsCandidatesByAuthor`、`GoogleBooksClientSearchTest.sendsAuthorRequest`、`OpenLibraryClientSearchTest.sendsAuthorRequest` |
+| 沒有 ISBN 的結果不列為候選書 | `GoogleBooksClientSearchTest.skipsItemsWithoutIsbn`、`OpenLibraryClientSearchTest.isbnRules` |
+| 只有 ISBN-10 的結果換算成 13 碼 | `IsbnsTest.convertsIsbn10`、`GoogleBooksClientSearchTest.convertsIsbn10` |
+| Google Books 查無時改查 Open Library | `BookSearchApiTest.fallsBackToOpenLibrary`、`googleUnavailableStillAsksOpenLibrary` |
+| 書名或作者搜尋顯示錯誤訊息（5 列） | `BookSearchApiTest.blankTitle`、`blankAuthor`、`notFound`、`authorNotFound`、`sourceUnavailable` |
+| 規則：去除空白、去重複、最多 10 本、搜尋方式不正確 | `BookSearchApiTest.trimsTitle`、`dedupesAndLimits`、`invalidSearchType` |
+
+查詢方式按鈕、點選候選書、回到搜尋結果是前端行為，在 19-3 驗證。
+
+### 怎麼驗證成功（19-2）
+**驗證 1：後端測試**（112 個全部通過，比步驟 18 多 27 個）
+```bash
+cd ~/Projects/Library_WabiSabi/backend
+```
+```bash
+./mvnw test
+```
+
+**驗證 2：實際呼叫 API**（後端要先重新啟動，才會載入新程式）
+```bash
+curl -s -G http://localhost:8080/api/books/search --data-urlencode "by=author" --data-urlencode "q=村上春樹"
+```
+`--data-urlencode` 會把中文和空白編碼成網址能用的格式（`%E6%9D%91...`），不用自己轉。
+
+2026-12-02 實際測試結果：
+
+| 查詢 | 結果 |
+|---|---|
+| 書名 深度工作力 | 200，3 本（第一本 `9789571394961`） |
+| 作者 村上春樹 | 200，10 本（第一本《人造衛星情人》`9789571330068`） |
+| 作者 Robert C. Martin | 200，10 本（第一本 Clean Code `9780136083252`） |
+| 作者 不存在的作者xyzqq | 404「找不到符合作者的書籍」 |
+| 作者 空白 | 400「請輸入作者」 |
+| `by=x` | 400「搜尋方式不正確」 |
+
+### 19-3 前端：查詢方式按鈕、候選書清單、回到搜尋結果
+
+**修改的檔案**
+```
+frontend/src/
+├── components/ViewToggle.vue          修改：可以傳入自己的按鈕清單（options）、停用（disabled）
+├── components/BookCandidateList.vue   新增：候選書清單（DESIGN.md 4.18）
+├── messages.js                        修改：「請輸入書名」「請輸入作者」
+└── views/HomeView.vue                 修改：三種查詢方式、候選書、回到搜尋結果
+documents/DESIGN.md                    修改：切換按鈕放在輸入框上方、縮圖沿用收藏卡片尺寸（實作時調整）
+```
+
+**`components/ViewToggle.vue`（script 與 template）**
+收藏頁的「清單／統計」已經有一個長得一模一樣的膠囊切換，所以不另外寫新元件，而是讓它可以接收不同的按鈕清單。沒傳 `options` 時維持「清單／統計」，收藏頁完全不用改。
+```vue
+<script setup>
+const view = defineModel({ type: String, default: 'list' })
+
+defineProps({
+  /** 按鈕清單；沒傳時就是收藏頁的「清單／統計」 */
+  options: {
+    type: Array,
+    default: () => [
+      { value: 'list', label: '清單' },
+      { value: 'stats', label: '統計' },
+    ],
+  },
+  /** 給螢幕閱讀器念的群組名稱 */
+  ariaLabel: { type: String, default: '切換檢視方式' },
+  /** 查詢中時停用，避免切換後舊的結果才回來 */
+  disabled: { type: Boolean, default: false },
+})
+</script>
+
+<template>
+  <div class="toggle" role="group" :aria-label="ariaLabel">
+    <button
+      v-for="option in options"
+      :key="option.value"
+      type="button"
+      :class="['chip', { 'is-selected': view === option.value }]"
+      :aria-pressed="view === option.value"
+      :disabled="disabled"
+      @click="view = option.value"
+    >
+      {{ option.label }}
+    </button>
+  </div>
+</template>
+```
+CSS 只多了 `.chip:disabled`（半透明、滑鼠變成禁止符號）。
+
+**`messages.js`（新增兩行）**
+```js
+  /** 書名、作者空白時由前端直接提示，不呼叫 API（與後端 Messages.java 相同，BDD v1.7.0 需求 12） */
+  TITLE_REQUIRED: '請輸入書名',
+  AUTHOR_REQUIRED: '請輸入作者',
+```
+
+**`components/BookCandidateList.vue`（新增，全文）**
+```vue
+<!--
+  候選書清單（DESIGN.md 4.18，v1.7.0）：書名或作者搜尋的結果。
+  每本一列：左封面縮圖、右書名／作者／出版社 · 年份；整列是一個按鈕，點了就通知父元件。
+  用法：<BookCandidateList :books="candidates" @select="openBook" />
+-->
+<script setup>
+import BaseCard from '@/components/BaseCard.vue'
+import BookCover from '@/components/BookCover.vue'
+
+defineProps({
+  books: { type: Array, required: true },
+})
+
+// emit：子元件「通知」父元件發生了什麼事，這裡是「使用者選了哪一本」
+const emit = defineEmits(['select'])
+
+/** 出版社 · 年份；沒有資料的部分省略（DESIGN.md 4.18：不顯示「—」） */
+function metaLine(book) {
+  const year = (book.publishDate || '').match(/\d{4}/) // "2021-11-05"、"July 2008" 都取出 4 位數年份
+  return [book.publisher, year ? year[0] : ''].filter((part) => part).join(' · ')
+}
+</script>
+
+<template>
+  <BaseCard>
+    <div class="head">
+      <p class="head__caption"><strong>搜尋結果</strong> (Search Results)</p>
+      <p class="head__count">找到 {{ books.length }} 本</p>
+    </div>
+
+    <ul class="list">
+      <li v-for="book in books" :key="book.isbn">
+        <!-- 用 <button>：滑鼠點、鍵盤 Tab＋Enter 都能選 -->
+        <button type="button" class="item" @click="emit('select', book)">
+          <BookCover :isbn="book.isbn" :title="book.title" :cover-url="book.coverUrl" size="sm" lazy />
+          <span class="item__info">
+            <span class="item__title">{{ book.title }}</span>
+            <span v-if="book.author" class="item__line">{{ book.author }}</span>
+            <span v-if="metaLine(book)" class="item__meta">{{ metaLine(book) }}</span>
+          </span>
+        </button>
+      </li>
+    </ul>
+  </BaseCard>
+</template>
+
+<style scoped>
+.head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
+.head__caption,
+.head__count {
+  margin: 0;
+  color: var(--color-text-muted);
+}
+
+.list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* 列與列之間的細分隔線 */
+.list li + li {
+  border-top: var(--line) solid var(--color-border);
+}
+
+.item {
+  display: flex;
+  align-items: flex-start;
+  gap: 20px;
+  width: 100%;
+  padding: 16px 8px;
+  background: none;
+  border: none;
+  border-radius: var(--radius-btn);
+  color: var(--color-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* 滑鼠移上去或用鍵盤選到時，背景稍深 */
+.item:hover,
+.item:focus-visible {
+  background: var(--color-bg);
+}
+
+.item__info {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0; /* 讓長書名可以換行 */
+  overflow-wrap: anywhere;
+}
+
+.item__title {
+  font-weight: 700;
+}
+
+.item__meta {
+  color: var(--color-text-muted);
+  font-size: 0.9em;
+}
+
+@media (max-width: 767px) {
+  .item {
+    gap: 16px;
+    padding: 12px 4px;
+  }
+}
+</style>
+```
+
+**`views/HomeView.vue`（修改後全文）**
+```vue
+<!--
+  首頁 /：查詢書籍（DESIGN.md 5.1）。
+  一個輸入框，用「ISBN／書名／作者」三個按鈕選擇查詢方式（v1.7.0）。
+  - ISBN：直接查詳細資料
+  - 書名、作者：先列出候選書，點選一本後再用它的 ISBN 查詳細資料，可「← 回到搜尋結果」
+  狀態：初始（虛線空狀態框）、候選書清單、查詢成功（結果卡片）、查詢錯誤（紅色錯誤框）。
+-->
+<script setup>
+import { computed, nextTick, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import PageTitle from '@/components/PageTitle.vue'
+import BaseInput from '@/components/BaseInput.vue'
+import BaseButton from '@/components/BaseButton.vue'
+import BaseCard from '@/components/BaseCard.vue'
+import BookCover from '@/components/BookCover.vue'
+import BookCandidateList from '@/components/BookCandidateList.vue'
+import ViewToggle from '@/components/ViewToggle.vue'
+import ErrorBox from '@/components/ErrorBox.vue'
+import EmptyBox from '@/components/EmptyBox.vue'
+import { api } from '@/api'
+import { auth, setLoggedOut } from '@/auth'
+import { showToast } from '@/toast'
+import { MESSAGES } from '@/messages'
+import { validateIsbn } from '@/validators'
+
+const router = useRouter()
+
+// ===== 三種查詢方式各自的文字（DESIGN.md 5.1-a、5.1-d） =====
+// 把「會因為查詢方式而不同的東西」集中放在一個物件，template 只要寫 currentMode.placeholder 就好
+const MODES = {
+  isbn: {
+    label: 'ISBN 查詢',
+    placeholder: '請輸入 13 位數 ISBN 碼...',
+    inputmode: 'numeric', // 手機跳出數字鍵盤
+    emptyText: '請在上方輸入 ISBN 碼並點擊「查詢」以檢視書籍詳細資訊',
+  },
+  title: {
+    label: '書名查詢',
+    placeholder: '請輸入書名關鍵字...',
+    inputmode: undefined,
+    emptyText: '請在上方輸入書名並點擊「查詢」以搜尋書籍',
+    requiredMessage: MESSAGES.TITLE_REQUIRED,
+  },
+  author: {
+    label: '作者查詢',
+    placeholder: '請輸入作者姓名...',
+    inputmode: undefined,
+    emptyText: '請在上方輸入作者並點擊「查詢」以搜尋書籍',
+    requiredMessage: MESSAGES.AUTHOR_REQUIRED,
+  },
+}
+
+// 給 ViewToggle 的三個按鈕
+const MODE_OPTIONS = [
+  { value: 'isbn', label: 'ISBN' },
+  { value: 'title', label: '書名' },
+  { value: 'author', label: '作者' },
+]
+
+// ===== 畫面狀態（ref：值一改，畫面就自動更新） =====
+const mode = ref('isbn') // 查詢方式：'isbn'、'title'、'author'（預設 ISBN）
+const keyword = ref('') // 輸入框的內容（保留使用者輸入的原樣）
+const book = ref(null) // 查到的書（詳細資料）；null = 沒有結果
+const candidates = ref(null) // 書名／作者搜尋的候選書；null = 還沒搜尋
+const detailOpen = ref(false) // 是否正在看某一本候選書的詳細資料（決定要不要顯示「← 回到搜尋結果」）
+const errorMessage = ref('') // 錯誤訊息；'' = 沒有錯誤
+const searching = ref(false) // 是否正在查詢（按鈕顯示「查詢中...」）
+const adding = ref(false) // 是否正在加入收藏（避免連按）
+const keywordField = ref(null) // 輸入框元件，清除或切換方式後用來把游標移回去
+
+const currentMode = computed(() => MODES[mode.value])
+
+// 什麼都沒有的時候，「清除」沒有東西可清，先停用
+const nothingToClear = computed(
+  () => !keyword.value && !book.value && !candidates.value && !errorMessage.value,
+)
+
+/** 清掉輸入框以外的所有結果 */
+function resetResults() {
+  book.value = null
+  candidates.value = null
+  detailOpen.value = false
+  errorMessage.value = ''
+}
+
+// 切換查詢方式：清空輸入與結果，游標移到輸入框（BDD v1.7.0「切換查詢方式會清空輸入與結果」）
+watch(mode, async () => {
+  keyword.value = ''
+  resetResults()
+  await nextTick() // 等畫面更新完（placeholder 換好）再把游標移過去
+  keywordField.value.focus()
+})
+
+/** 按下「查詢」：依照目前的查詢方式分兩條路 */
+function search() {
+  resetResults()
+  if (mode.value === 'isbn') {
+    searchByIsbn()
+  } else {
+    searchByKeyword()
+  }
+}
+
+/** ISBN 查詢（原本的流程） */
+async function searchByIsbn() {
+  const isbn = keyword.value.trim()
+
+  // 前端先驗證：空白、格式錯誤都不呼叫 API（設計決策 10）
+  const invalid = validateIsbn(isbn)
+  if (invalid) {
+    errorMessage.value = invalid
+    return
+  }
+
+  await loadBook(isbn)
+}
+
+/** 書名／作者搜尋：列出候選書（GET /api/books/search?by=title|author&q=…） */
+async function searchByKeyword() {
+  const q = keyword.value.trim()
+  if (!q) {
+    errorMessage.value = currentMode.value.requiredMessage // 空白時前端直接提示，不呼叫 API
+    return
+  }
+
+  searching.value = true
+  // encodeURIComponent：中文、空白、& 這些字元要先編碼，才能放進網址
+  const result = await api.get(`/api/books/search?by=${mode.value}&q=${encodeURIComponent(q)}`)
+  searching.value = false
+
+  if (result.ok) {
+    candidates.value = result.data
+  } else {
+    // 404 找不到符合書名（作者）的書籍、503 查詢失敗…都直接顯示後端的訊息
+    errorMessage.value = result.data.message
+  }
+}
+
+/** 用 ISBN 查詳細資料（ISBN 查詢、點選候選書共用） */
+async function loadBook(isbn) {
+  searching.value = true
+  const result = await api.get(`/api/books/${encodeURIComponent(isbn)}`)
+  searching.value = false
+
+  if (result.ok) {
+    book.value = result.data
+  } else {
+    // 404 找不到此書籍、503 查詢失敗，請稍後再試…都直接顯示後端的訊息
+    errorMessage.value = result.data.message
+  }
+}
+
+/** 點選一本候選書：用它的 ISBN 走原本的查詢流程（候選書清單留著，回去時不用重查） */
+async function openCandidate(candidate) {
+  detailOpen.value = true
+  errorMessage.value = ''
+  window.scrollTo({ top: 0 }) // 清單可能很長，回到頁面上方看詳細資料
+  await loadBook(candidate.isbn)
+}
+
+/** 按下「← 回到搜尋結果」：用記憶體裡的候選書，不重新呼叫 API */
+function backToCandidates() {
+  book.value = null
+  errorMessage.value = ''
+  detailOpen.value = false
+}
+
+/** 按下「清除」：清空輸入框與所有結果，回到初始狀態，游標移回輸入框方便輸入下一本 */
+function clearSearch() {
+  keyword.value = ''
+  resetResults()
+  keywordField.value.focus()
+}
+
+/** 按下「+ 加入收藏」 */
+async function addFavorite() {
+  // 未登入：提示並導向登入/註冊頁
+  if (!auth.user) {
+    goLogin()
+    return
+  }
+
+  adding.value = true
+  const result = await api.post('/api/favorites/add', { isbn: book.value.isbn })
+  adding.value = false
+
+  if (result.ok) {
+    showToast(result.data.message) // 已成功加入收藏
+  } else if (result.status === 409) {
+    showToast(result.data.message, 'warning') // 此書籍已在收藏清單中，請勿重複收藏
+  } else if (result.status === 401) {
+    // 畫面以為有登入，但 Session 已經失效：當作未登入處理
+    setLoggedOut()
+    goLogin()
+  } else {
+    showToast(result.data.message, 'error')
+  }
+}
+
+function goLogin() {
+  showToast(MESSAGES.FAVORITE_LOGIN_REQUIRED, 'warning')
+  router.push('/login')
+}
+
+/** 欄位沒有資料時顯示「—」 */
+function orDash(value) {
+  return value ? value : '—'
+}
+</script>
+
+<template>
+  <div class="page page--wide">
+    <PageTitle title="首頁 — 書籍查詢" />
+
+    <!-- 查詢方式：ISBN／書名／作者（DESIGN.md 4.17）；查詢中停用，避免切換後舊的結果才回來 -->
+    <ViewToggle
+      v-model="mode"
+      :options="MODE_OPTIONS"
+      aria-label="選擇查詢方式"
+      :disabled="searching"
+      class="modes"
+    />
+
+    <!-- form + @submit.prevent：按 Enter 也能查詢，而且不會重新整理網頁 -->
+    <form class="search" @submit.prevent="search">
+      <BaseInput
+        ref="keywordField"
+        v-model="keyword"
+        class="search__input"
+        :label="currentMode.label"
+        :placeholder="currentMode.placeholder"
+        :inputmode="currentMode.inputmode"
+      />
+      <div class="search__actions">
+        <BaseButton type="submit" class="search__button" spaced :disabled="searching">
+          {{ searching ? '查詢中...' : '查詢' }}
+        </BaseButton>
+        <!-- 查詢中停用，避免清除後舊的查詢結果才回來 -->
+        <BaseButton
+          variant="secondary"
+          class="search__button"
+          spaced
+          :disabled="searching || nothingToClear"
+          @click="clearSearch"
+        >
+          清除
+        </BaseButton>
+      </div>
+    </form>
+
+    <!-- 從候選書點進來的：可以回到原本的清單（DESIGN.md 4.18） -->
+    <button v-if="candidates && detailOpen && !searching" type="button" class="back" @click="backToCandidates">
+      ← 回到搜尋結果
+    </button>
+
+    <!-- 狀態 (c)：查詢錯誤 -->
+    <ErrorBox v-if="errorMessage">⚠ 錯誤提示：{{ errorMessage }}</ErrorBox>
+
+    <!-- 狀態 (b)：查詢成功 -->
+    <BaseCard v-else-if="book">
+      <!-- 左封面、右資訊（手機版改成上下排列，見下方 CSS） -->
+      <div class="result">
+        <BookCover
+          :isbn="book.isbn"
+          :title="book.title"
+          :cover-url="book.coverUrl"
+          size="lg"
+          class="result__cover"
+        />
+        <div class="result__info">
+          <p class="result__caption"><strong>查詢結果</strong> (Search Result)</p>
+          <h2 class="result__title">書名：{{ book.title }}</h2>
+          <p class="result__line">作者：{{ orDash(book.author) }}</p>
+          <p class="result__line">出版日期：{{ orDash(book.publishDate) }}</p>
+          <p class="result__line">出版社：{{ orDash(book.publisher) }}</p>
+          <p class="result__line">頁數：{{ book.pageCount ? `${book.pageCount} 頁` : '—' }}</p>
+          <p class="result__isbn">ISBN：{{ book.isbn }}</p>
+          <BaseButton variant="secondary" class="result__add" :disabled="adding" @click="addFavorite">
+            + 加入收藏
+          </BaseButton>
+        </div>
+      </div>
+    </BaseCard>
+
+    <!-- 狀態 (d)：書名／作者搜尋的候選書清單 -->
+    <BookCandidateList v-else-if="candidates && !detailOpen" :books="candidates" @select="openCandidate" />
+
+    <!-- 狀態 (a)：初始（查詢中、或正在載入候選書的詳細資料時不顯示） -->
+    <EmptyBox v-else-if="!searching && !detailOpen">
+      {{ currentMode.emptyText }}
+    </EmptyBox>
+  </div>
+</template>
+
+<style scoped>
+/* ===== 查詢方式切換：在輸入框上方、靠左（DESIGN.md 4.17） ===== */
+.modes {
+  margin-bottom: 20px;
+}
+
+/* ===== 「← 回到搜尋結果」：文字按鈕 ===== */
+.back {
+  min-height: var(--tap-min);
+  margin-bottom: 12px;
+  padding: 0 4px;
+  background: none;
+  border: none;
+  color: var(--color-text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.back:hover {
+  color: var(--color-text);
+  text-decoration: underline;
+}
+
+/* ===== 查詢列：輸入框約 65%＋「查詢」「清除」兩個按鈕約 35%，同一列 ===== */
+.search {
+  display: flex;
+  align-items: flex-end; /* 按鈕對齊輸入框底部（輸入框上方有標籤） */
+  gap: 32px;
+  margin-bottom: 48px;
+}
+
+.search__input {
+  flex: 13;
+}
+
+.search__actions {
+  flex: 7;
+  display: flex;
+  gap: 12px;
+}
+
+.search__button {
+  flex: 1;
+  padding: 0 12px; /* 兩個按鈕並排，左右內距縮小，避免文字被擠到換行 */
+}
+
+/* ===== 結果卡片：左封面（120×180）、右資訊（DESIGN.md 5.1-b、4.10） ===== */
+.result {
+  display: flex;
+  align-items: flex-start;
+  gap: 32px;
+}
+
+.result__info {
+  flex: 1;
+  min-width: 0; /* 讓長書名可以換行 */
+}
+
+.result__caption {
+  margin: 0 0 24px;
+  color: var(--color-text-muted);
+}
+
+.result__title {
+  margin: 0 0 20px;
+  font-size: 1.3em;
+  font-weight: 700;
+}
+
+.result__line {
+  margin: 0 0 16px;
+}
+
+.result__isbn {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: 0.9em;
+}
+
+/* 「+ 加入收藏」：靠左、約卡片寬 35%；與 ISBN 行至少隔 16px（DESIGN.md 5.1-b）
+   按鈕現在放在封面右側的資訊欄裡，資訊欄比整張卡片窄，所以用 40% 換算回來約等於卡片寬的 35% */
+.result__add {
+  width: 40%;
+  margin-top: 24px;
+}
+
+/* 平板：按鈕約卡片寬 50% */
+@media (max-width: 1023px) {
+  .search {
+    gap: 24px;
+  }
+
+  /* 平板：約卡片寬 50%（資訊欄較窄，換算成 65%） */
+  .result__add {
+    width: 65%;
+  }
+}
+
+/* 手機：輸入框與按鈕上下排列、各自滿寬；加入收藏按鈕滿寬 */
+@media (max-width: 767px) {
+  .search {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 16px;
+    margin-bottom: 32px;
+  }
+
+  /* 封面置中放在上方，資訊在下方 */
+  .result {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 24px;
+  }
+
+  .result__cover {
+    align-self: center;
+  }
+
+  .result__add {
+    width: 100%;
+  }
+}
+</style>
+```
+
+### 白話說明（19-3）
+- **`MODES` 物件**：三種查詢方式只有「文字」不一樣（標籤、placeholder、空狀態、錯誤訊息），所以把它們集中在一個物件，template 寫 `currentMode.placeholder`，就會自動顯示目前方式的文字。和後端的 `SearchType` 是同一個想法。
+- **`watch(mode, …)`**：`watch` 是「盯著某個值，一改變就做事」。這裡盯著查詢方式，一切換就清空輸入框和結果。`nextTick` 是「等 Vue 把畫面更新完」，之後再把游標移到輸入框。
+- **兩條路**：`search()` 依照查詢方式分成 `searchByIsbn()`（原本的流程）和 `searchByKeyword()`（呼叫新的搜尋 API）。兩條路最後都用 `loadBook(isbn)` 查詳細資料，所以「點選候選書」和「直接輸入 ISBN」看到的結果卡片完全一樣，加入收藏也一樣。
+- **`candidates` 和 `detailOpen`**：候選書清單一直留在 `candidates` 裡；`detailOpen` 只決定「現在看清單還是看某一本」。所以「← 回到搜尋結果」只要把 `detailOpen` 改回 `false`，不用重新呼叫 API。
+- **`emit('select', book)`**：子元件（候選書清單）不自己查詳細資料，只「通知」父元件「使用者選了這本」，由首頁決定接下來做什麼。元件只負責顯示，比較好重複使用。
+- **`encodeURIComponent`**：書名可能有中文、空白、`&`。`&` 在網址裡是「下一個參數」的意思，不編碼的話，`q=A&B` 會被誤認成兩個參數。
+- **查詢中停用三個按鈕**：避免「搜尋村上春樹 → 馬上切到書名」時，舊的搜尋結果晚一步回來，出現在書名模式的畫面上。
+
+### 對應的 Scenario（BDD v1.7.0，前端部分）
+| Scenario | 驗證方式 |
+|---|---|
+| 首頁預設為 ISBN 查詢 | 瀏覽器 |
+| 切換查詢方式會清空輸入與結果（書名、作者） | 瀏覽器 |
+| 用書名搜尋，列出候選書（畫面顯示「找到 N 本」） | 瀏覽器 |
+| 用作者搜尋，列出候選書 | 瀏覽器 |
+| 點選候選書後顯示書籍詳細資訊 | 瀏覽器 |
+| 從書籍詳細資訊回到搜尋結果（不重新呼叫 API） | 瀏覽器（看 Network 分頁沒有新的 `/api/books/search` 請求） |
+| 書名或作者搜尋顯示錯誤訊息（空白由前端提示） | 瀏覽器 |
+
+### 怎麼驗證成功（19-3）
+**驗證 1：前端建置**
+```bash
+cd ~/Projects/Library_WabiSabi/frontend
+```
+```bash
+npm run build
+```
+出現 `✓ built` 就代表沒有語法錯誤。
+
+**驗證 2：瀏覽器**（後端要重新啟動過；前端 `npm run dev` 會自動更新）
+1. 打開 `http://localhost:5173/`，「ISBN」是深色（選取狀態）。
+2. 輸入 `9789861343722` 查詢，出現結果後點「書名」：輸入框和結果都被清空，提示文字變成「請輸入書名關鍵字...」。
+3. 直接按「查詢」：顯示「請輸入書名」，而且開發者工具的 Network 分頁沒有送出請求。
+4. 輸入 `深度工作力` 查詢：出現「找到 3 本」的清單。
+5. 點第一本：出現詳細資料、「+ 加入收藏」和「← 回到搜尋結果」。
+6. 點「← 回到搜尋結果」：回到同一份清單，Network 分頁沒有新的 `/api/books/search`。
+7. 點「作者」，輸入 `村上春樹` 後按 Enter：出現候選書清單。
+8. 點「清除」：回到初始的空狀態框，「清除」變成停用。
+9. 分別在 375px、768px、1280px 寬度重做一次第 4 步，確認沒有水平捲軸、按鈕不換行。
+
+2026-12-02 用 Chrome 無頭模式（playwright-core）自動跑過以上步驟，13 項全部通過；三種寬度都沒有水平捲軸。
+
+### 19-4 文件
+- `MANUAL_TEST.md` 新增**第 8 輪**（8.1～8.10）與 BDD Scenario 對照；測試紀錄加上 2026-12-02 的自動驗證結果。
+- `DESIGN.md`：實作時把切換按鈕放在輸入框上方、縮圖沿用收藏卡片尺寸（版本號仍為 v1.7.0，因為這個階段還沒合併進 main）。
+
+### 19-5 在本機合併進 main
+和步驟 15-7 相同，把分支名稱換成 `feature/book-title-search`：
+```bash
+git switch main
+```
+```bash
+git pull --ff-only
+```
+```bash
+git merge --no-ff feature/book-title-search
+```
+合併後先在 main 上跑一次後端測試，全部通過才 push：
+```bash
+cd backend && ./mvnw test && cd ..
+```
+```bash
+git push origin main
+```
+```bash
+git branch -d feature/book-title-search
+```
+
+---
+
 ## 如何快速上手
 
 這一節不是考前複習清單，而是「**下次自己從零重做一遍時，該怎麼開始、怎麼前進、卡住怎麼辦**」的實戰指南。
