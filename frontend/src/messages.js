@@ -6,6 +6,9 @@ export const MESSAGES = {
   // ===== 書籍查詢（前端驗證） =====
   ISBN_REQUIRED: '請輸入 ISBN 碼',
   ISBN_INVALID: 'ISBN 碼格式錯誤或無效',
+  /** 書名、作者空白時由前端直接提示，不呼叫 API（與後端 Messages.java 相同，BDD v1.7.0 需求 12） */
+  TITLE_REQUIRED: '請輸入書名',
+  AUTHOR_REQUIRED: '請輸入作者',
 
   // ===== 登入 / 註冊（前端驗證） =====
   NICKNAME_REQUIRED: '請輸入暱稱',
