@@ -16,6 +16,14 @@ public final class Messages {
 	public static final String BOOK_NOT_FOUND = "找不到此書籍";
 	public static final String BOOK_LOOKUP_FAILED = "查詢失敗，請稍後再試";
 
+	// ===== 用書名或作者搜尋（BDD v1.7.0 需求 12；來源無法使用時共用 BOOK_LOOKUP_FAILED） =====
+	public static final String TITLE_REQUIRED = "請輸入書名";
+	public static final String TITLE_NOT_FOUND = "找不到符合書名的書籍";
+	public static final String AUTHOR_REQUIRED = "請輸入作者";
+	public static final String AUTHOR_NOT_FOUND = "找不到符合作者的書籍";
+	/** 網址的 by 不是 title 或 author（正常操作畫面不會發生，BDD 未定義） */
+	public static final String SEARCH_TYPE_INVALID = "搜尋方式不正確";
+
 	// ===== 登入 / 註冊 =====
 	public static final String NICKNAME_REQUIRED = "請輸入暱稱";
 	public static final String MOBILE_REQUIRED = "請輸入手機號碼";

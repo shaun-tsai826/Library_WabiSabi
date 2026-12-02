@@ -11,6 +11,8 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
+import com.wabisabi.library.common.Isbns;
+import com.wabisabi.library.common.SearchType;
 import com.wabisabi.library.entity.Book;
 
 import tools.jackson.databind.JsonNode;
@@ -20,6 +22,9 @@ import tools.jackson.databind.JsonNode;
  * 免費、不需要 API 金鑰。
  *
  * 呼叫的網址：https://openlibrary.org/api/books?bibkeys=ISBN:9780132350884&format=json&jscmd=data
+ * 書名、作者搜尋（v1.7.0，Google Books 查無或無法使用時的備援）：
+ *   https://openlibrary.org/search.json?title=clean%20code&limit=20&fields=title,author_name,first_publish_year,isbn,cover_i
+ *   https://openlibrary.org/search.json?author=Robert%20C.%20Martin&limit=20&fields=...（同上）
  * 逾時時間與 Google Books 共用 application.properties 的 spring.http.clients.* 設定。
  */
 @Component
@@ -57,6 +62,95 @@ public class OpenLibraryClient {
 			throw new BookSourceUnavailableException("Open Library", e);
 		}
 		return toBook(isbn, root);
+	}
+
+	/** 書名、作者搜尋最多要幾筆（有些沒有 ISBN 會被略過，所以多要一些，最後由 BookService 取前 10 本） */
+	static final int SEARCH_FETCH_SIZE = 20;
+
+	/**
+	 * 用書名或作者搜尋候選書（BDD v1.7.0 需求 12）。回傳的 Book 只用來顯示清單，不會存進資料庫。
+	 *
+	 * @param type TITLE → title=關鍵字；AUTHOR → author=關鍵字
+	 * @return 有 ISBN 的候選書（照 Open Library 的順序）；查無 → 空清單
+	 * @throws BookSourceUnavailableException Open Library 無法使用時
+	 */
+	public List<Book> search(SearchType type, String keyword) {
+		JsonNode root;
+		try {
+			// fields 只要我們用得到的欄位，回傳的資料會小很多
+			root = restClient.get()
+					.uri("/search.json?{param}={keyword}&limit={size}&fields=title,author_name,first_publish_year,isbn,cover_i",
+							type.getOpenLibraryParam(), keyword, SEARCH_FETCH_SIZE)
+					.retrieve()
+					.body(JsonNode.class);
+		} catch (RestClientException e) {
+			log.warn("Open Library 搜尋失敗（{} {}）：{}", type, keyword, e.getMessage());
+			throw new BookSourceUnavailableException("Open Library", e);
+		}
+		return toCandidates(root);
+	}
+
+	/**
+	 * 把搜尋結果的 JSON 轉成候選書清單（書名、作者搜尋共用）。（package 層級可見，方便單元測試直接呼叫）
+	 *
+	 * JSON 大概長這樣：
+	 * { "numFound": 52,
+	 *   "docs": [ { "title": "Clean Code", "author_name": ["Robert C. Martin"],
+	 *               "first_publish_year": 2008, "cover_i": 9641232,
+	 *               "isbn": ["3826655486", "9780132350884", ...] } ] }
+	 *
+	 * 注意：Open Library 的一筆是一部「作品」，isbn 混著這部作品所有版本的 ISBN，
+	 * 分不出哪個是哪個版本，所以這裡只取第一個能用的 ISBN（13 碼優先，沒有才用 10 碼換算）。
+	 * 出版社也一樣分不出版本，所以候選書不放出版社；使用者點選後，會用這個 ISBN 查到該版本的完整資料。
+	 */
+	static List<Book> toCandidates(JsonNode root) {
+		List<Book> books = new ArrayList<>();
+		if (root == null) {
+			return books;
+		}
+		for (JsonNode doc : root.path("docs")) {
+			String title = text(doc.path("title"));
+			Optional<String> isbn = findIsbn13(doc.path("isbn"));
+			if (title.isEmpty() || isbn.isEmpty()) {
+				continue;
+			}
+
+			List<String> authors = new ArrayList<>();
+			for (JsonNode author : doc.path("author_name")) {
+				String name = text(author);
+				if (!name.isEmpty()) {
+					authors.add(name);
+				}
+			}
+
+			// first_publish_year 是數字（例如 2008），沒有時是空字串
+			String year = text(doc.path("first_publish_year"));
+
+			Book book = new Book(isbn.get(), limit(title, 255), limit(String.join("、", authors), 255),
+					limit(year, 20));
+			// cover_i 是封面編號，可以組成封面網址
+			int coverId = doc.path("cover_i").asInt(0);
+			if (coverId > 0) {
+				book.setCoverUrl("https://covers.openlibrary.org/b/id/" + coverId + "-M.jpg");
+			}
+			books.add(book);
+		}
+		return books;
+	}
+
+	/** 從 isbn 清單找出第一個 13 碼的 ISBN；沒有的話，用第一個 10 碼的換算 */
+	private static Optional<String> findIsbn13(JsonNode isbns) {
+		Optional<String> fromIsbn10 = Optional.empty();
+		for (JsonNode node : isbns) {
+			String value = text(node);
+			if (value.matches("[0-9]{13}")) {
+				return Optional.of(value);
+			}
+			if (fromIsbn10.isEmpty()) {
+				fromIsbn10 = Isbns.toIsbn13(value);
+			}
+		}
+		return fromIsbn10;
 	}
 
 	/**

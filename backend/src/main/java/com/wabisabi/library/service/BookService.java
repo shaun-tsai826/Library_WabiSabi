@@ -1,5 +1,9 @@
 package com.wabisabi.library.service;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import org.springframework.http.HttpStatus;
@@ -9,6 +13,7 @@ import com.wabisabi.library.client.BookSourceUnavailableException;
 import com.wabisabi.library.client.GoogleBooksClient;
 import com.wabisabi.library.client.OpenLibraryClient;
 import com.wabisabi.library.common.Messages;
+import com.wabisabi.library.common.SearchType;
 import com.wabisabi.library.dto.BookResponse;
 import com.wabisabi.library.entity.Book;
 import com.wabisabi.library.exception.ApiException;
@@ -167,6 +172,83 @@ public class BookService {
 			book.setPublisher(""); // 兩邊都查無：標記成「補過了」，以後不再重複查
 		}
 		bookRepository.save(book);
+	}
+
+	/** 書名、作者搜尋最多回傳幾本候選書 */
+	static final int MAX_SEARCH_RESULTS = 10;
+
+	/**
+	 * 用書名或作者搜尋候選書（BDD v1.7.0 需求 12）。順序：
+	 * 0. 搜尋方式（by）必須是 title 或 author
+	 * 1. 關鍵字去除前後空白，不可為空白（「請輸入書名」或「請輸入作者」）
+	 * 2. 問 Google Books；有任何候選書就直接回傳，不再問 Open Library
+	 * 3. Google 查無或無法使用 → 問 Open Library
+	 * 4. 都沒有候選書：
+	 *    - 兩個來源都明確回答「查無」→ 404 找不到符合書名（作者）的書籍
+	 *    - 有任一來源無法使用 → 503 查詢失敗，請稍後再試
+	 *
+	 * 注意：搜尋結果「不存」進本機 books 表。使用者點選其中一本之後，
+	 * 前端會再呼叫 findByIsbn，那時才照原本的規則查詳細資料、存回本機。
+	 */
+	public List<BookResponse> search(String by, String rawKeyword) {
+		// 0. 搜尋方式
+		SearchType type = SearchType.fromParam(by);
+		if (type == null) {
+			throw new ApiException(HttpStatus.BAD_REQUEST, Messages.SEARCH_TYPE_INVALID);
+		}
+
+		// 1. 關鍵字檢查
+		String keyword = (rawKeyword == null) ? "" : rawKeyword.trim();
+		if (keyword.isEmpty()) {
+			throw new ApiException(HttpStatus.BAD_REQUEST, type.getRequiredMessage());
+		}
+
+		boolean anySourceUnavailable = false;
+
+		// 2. 問 Google Books
+		try {
+			List<Book> googleBooks = googleBooksClient.search(type, keyword);
+			if (!googleBooks.isEmpty()) {
+				return toSearchResults(googleBooks);
+			}
+		} catch (BookSourceUnavailableException e) {
+			anySourceUnavailable = true;
+		}
+
+		// 3. 問 Open Library
+		try {
+			List<Book> openLibraryBooks = openLibraryClient.search(type, keyword);
+			if (!openLibraryBooks.isEmpty()) {
+				return toSearchResults(openLibraryBooks);
+			}
+		} catch (BookSourceUnavailableException e) {
+			anySourceUnavailable = true;
+		}
+
+		// 4. 都沒有候選書
+		if (anySourceUnavailable) {
+			throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, Messages.BOOK_LOOKUP_FAILED);
+		}
+		throw new ApiException(HttpStatus.NOT_FOUND, type.getNotFoundMessage());
+	}
+
+	/**
+	 * 去掉重複的 ISBN（同一本書只留第一次出現的），最多取 MAX_SEARCH_RESULTS 本，再轉成回應。
+	 * LinkedHashMap 會記住放進去的順序，所以結果仍然照來源給的順序排。
+	 */
+	private List<BookResponse> toSearchResults(List<Book> books) {
+		Map<String, Book> byIsbn = new LinkedHashMap<>();
+		for (Book book : books) {
+			if (byIsbn.size() >= MAX_SEARCH_RESULTS) {
+				break;
+			}
+			byIsbn.putIfAbsent(book.getIsbn(), book);
+		}
+		List<BookResponse> results = new ArrayList<>();
+		for (Book book : byIsbn.values()) {
+			results.add(new BookResponse(book));
+		}
+		return results;
 	}
 
 	/** 存回本機（下次就不用再問外部來源），再轉成回應 */
